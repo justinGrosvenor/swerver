@@ -780,6 +780,56 @@ pub const Handler = struct {
         const handshake_keys_opt: ?crypto.Keys = conn.crypto_ctx.handshake.server;
         const application_keys_opt: ?crypto.Keys = conn.crypto_ctx.application.server;
 
+        // ---- CONNECTION_CLOSE (RFC 9000 §10.2) ----
+        // A protocol error moved us into the closing state. Emit a single
+        // CONNECTION_CLOSE at the highest encryption level the peer can read,
+        // then send nothing else. `close_sent` keeps us from re-emitting it on
+        // every later datagram while the connection lingers (the pool reaps it
+        // on the idle timer). Level selection: 1-RTT once the handshake is
+        // confirmed, otherwise Initial (the client can always read Initial
+        // before confirmation), falling back to Handshake.
+        if (conn.state == .closing and !conn.close_sent) {
+            const close_payload = ClosePayload{
+                .error_code = @intFromEnum(conn.close_error orelse types.TransportError.no_error),
+                .is_app = conn.close_is_app,
+                .reason = conn.close_reason orelse "",
+            };
+            if (application_keys_opt != null and conn.handshake_done_sent) {
+                const built = try buildShortPacket(self.response_buffer[offset..], .{
+                    .conn = conn,
+                    .keys = &application_keys_opt.?,
+                    .close = close_payload,
+                });
+                offset += built.bytes_written;
+            } else if (initial_keys_opt != null) {
+                const built = try buildHandshakePacket(self.response_buffer[offset..], .{
+                    .packet_type = .initial,
+                    .conn = conn,
+                    .crypto_data = &.{},
+                    .keys = &initial_keys_opt.?,
+                    .pad_datagram_to = 0,
+                    .datagram_bytes_so_far = offset,
+                    .ack_largest = null,
+                    .close = close_payload,
+                });
+                offset += built.bytes_written;
+            } else if (handshake_keys_opt != null) {
+                const built = try buildHandshakePacket(self.response_buffer[offset..], .{
+                    .packet_type = .handshake,
+                    .conn = conn,
+                    .crypto_data = &.{},
+                    .keys = &handshake_keys_opt.?,
+                    .pad_datagram_to = 0,
+                    .datagram_bytes_so_far = offset,
+                    .ack_largest = null,
+                    .close = close_payload,
+                });
+                offset += built.bytes_written;
+            }
+            conn.close_sent = true;
+            return self.response_buffer[0..offset];
+        }
+
         const initial_crypto = if (initial_keys_opt != null) conn.getPendingCryptoData(types.PacketNumberSpace.initial) else &.{};
         const handshake_crypto = if (handshake_keys_opt != null) conn.getPendingCryptoData(types.PacketNumberSpace.handshake) else &.{};
 
@@ -908,11 +958,34 @@ pub const Handler = struct {
 /// all three packet number spaces so there's no "this builder generates
 /// single-range, that builder generates multi-range" asymmetry to
 /// reason about.
+/// A pending CONNECTION_CLOSE to serialize into an outgoing packet. Used by
+/// the send path when a connection has entered the closing state.
+const ClosePayload = struct {
+    /// Raw error code: a QUIC TransportError for a transport close, or an
+    /// application (HTTP/3) error code for an application close.
+    error_code: u64,
+    /// true -> application close (frame 0x1d, RFC 9000 §19.19); false ->
+    /// transport close (frame 0x1c).
+    is_app: bool,
+    reason: []const u8 = "",
+};
+
+/// Write the pending CONNECTION_CLOSE frame into `out`, returning bytes used.
+fn writeCloseFrame(out: []u8, c: ClosePayload) Error!usize {
+    return if (c.is_app)
+        frame.writeApplicationClose(out, c.error_code, c.reason) catch Error.HandshakeFailed
+    else
+        frame.writeConnectionClose(out, c.error_code, null, c.reason) catch Error.HandshakeFailed;
+}
+
 const BuildPacketOptions = struct {
     packet_type: types.PacketType,
     conn: *connection.Connection,
     crypto_data: []const u8,
     keys: *const crypto.Keys,
+    /// If set, emit this CONNECTION_CLOSE frame and no CRYPTO. The closing
+    /// send path uses this to tear the connection down at the right level.
+    close: ?ClosePayload = null,
     /// If non-zero, pad so the total datagram (this packet + everything
     /// already in the buffer up to `datagram_bytes_so_far`) reaches at least
     /// this many bytes.
@@ -1028,6 +1101,13 @@ fn buildHandshakePacket(out: []u8, opts: BuildPacketOptions) Error!BuildPacketRe
         off += acked;
     }
 
+    // CONNECTION_CLOSE (RFC 9000 §10.2): on the closing path we emit just the
+    // close frame (the caller passes empty crypto_data), tearing the
+    // connection down at this encryption level.
+    if (opts.close) |c| {
+        off += try writeCloseFrame(out[off..], c);
+    }
+
     // CRYPTO frame carrying the TLS handshake bytes (if any).
     // Uses the per-space crypto_send_offset for correct multi-packet flights.
     if (opts.crypto_data.len > 0) {
@@ -1114,6 +1194,10 @@ pub const BuildShortPacketOptions = struct {
     /// the STREAM frame always carries an explicit length, so trailing
     /// 0x00 PADDING frames are not mistaken for stream data.
     pad_to: usize = 0,
+    /// If set, emit this CONNECTION_CLOSE frame and nothing else (no
+    /// HANDSHAKE_DONE, uni-stream, flow-control, or STREAM frames). Used by
+    /// the closing send path to tear the connection down in 1-RTT.
+    close: ?ClosePayload = null,
 };
 
 pub const StreamFramePayload = struct {
@@ -1194,6 +1278,13 @@ pub fn buildShortPacket(out: []u8, opts: BuildShortPacketOptions) Error!BuildPac
         off += acked;
     }
 
+    // CONNECTION_CLOSE short-header path: emit just the close frame (after any
+    // ACK) and skip every other optional frame — we are tearing the
+    // connection down, not advancing it.
+    if (opts.close) |c| {
+        off += try writeCloseFrame(out[off..], c);
+    } else {
+
     // HANDSHAKE_DONE frame (sent exactly once after handshake completes)
     if (opts.send_handshake_done) {
         const written = frame.writeHandshakeDone(out[off..]) catch return Error.HandshakeFailed;
@@ -1259,6 +1350,8 @@ pub fn buildShortPacket(out: []u8, opts: BuildShortPacketOptions) Error!BuildPac
         const written = frame.writeStream(out[off..], sd.stream_id, sd.offset, sd.data, sd.fin) catch return Error.HandshakeFailed;
         off += written;
     }
+
+    } // end: not a CONNECTION_CLOSE packet
 
     // Need at least one byte of plaintext (a PING frame, type 0x01) so
     // header protection has a sample to work on. RFC 9001 §5.4.2: the
@@ -1453,6 +1546,51 @@ test "buildShortPacket produces a parseable, decryptable 1-RTT packet" {
         if (fr.frame == .handshake_done) saw_handshake_done = true;
     }
     try std.testing.expect(saw_handshake_done);
+}
+
+test "buildResponseFlight emits a 1-RTT CONNECTION_CLOSE when the connection is closing" {
+    if (!build_options.enable_http3) return;
+    const allocator = std.testing.allocator;
+    var handler = Handler.init(allocator, true, 100);
+    defer handler.deinit();
+
+    const peer_cid = types.ConnectionId.init(&[_]u8{ 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8 });
+    var conn = connection.Connection.init(allocator, true, peer_cid);
+    defer conn.deinit();
+
+    const keys = crypto.deriveKeysFromSecret(&([_]u8{0x42} ** 32));
+    conn.crypto_ctx.application.server = keys;
+    conn.handshake_done_sent = true; // 1-RTT established -> short-header close
+    conn.address_validated = true; // lift the anti-amplification gate
+    conn.close(.frame_encoding_error, "bad frame");
+
+    const flight = try handler.buildResponseFlight(&conn);
+    try std.testing.expect(flight.len > 0);
+    try std.testing.expect(conn.close_sent);
+
+    // Decrypt the short-header packet and confirm it carries a transport
+    // CONNECTION_CLOSE with the frame_encoding_error code.
+    var dec: [512]u8 = undefined;
+    @memcpy(dec[0..flight.len], flight);
+    const parsed = packet.parseHeader(dec[0..flight.len], peer_cid.len);
+    try std.testing.expectEqual(packet.ParseState.complete, parsed.state);
+    const sh = parsed.header.?.short;
+    const un = try crypto.unprotectPacket(&keys, 0, sh.packet_number_offset, dec[0..], flight.len);
+    const payload = dec[un.header_len .. un.header_len + un.payload_len];
+    var saw_close = false;
+    var off: usize = 0;
+    while (off < payload.len) {
+        const fr = try frame.parseFrame(payload[off..]);
+        off += fr.consumed;
+        if (fr.frame == .connection_close) {
+            saw_close = true;
+            try std.testing.expectEqual(
+                @as(u64, @intFromEnum(types.TransportError.frame_encoding_error)),
+                fr.frame.connection_close.error_code,
+            );
+        }
+    }
+    try std.testing.expect(saw_close);
 }
 
 test "buildShortPacket pad_to produces an exact-size, decryptable STREAM packet (GSO segment)" {

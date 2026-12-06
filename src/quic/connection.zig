@@ -427,67 +427,107 @@ pub const TransportParams = struct {
         return off;
     }
 
-    /// Parse a peer's transport parameters TLV blob into this struct.
-    /// Unknown parameters are silently ignored (forward compatibility).
+    /// Parse a *client's* transport parameters TLV blob into this struct.
+    /// swerver's QUIC stack is server-only, so the peer is always the client.
+    /// Validates per RFC 9000 §7.3 / §7.4 / §18.2 and returns
+    /// error.TransportParameterError on any violation; the caller maps that to
+    /// a CONNECTION_CLOSE with TRANSPORT_PARAMETER_ERROR (0x08). Unknown /
+    /// GREASE parameters are ignored for forward compatibility.
     pub fn decode(self: *TransportParams, blob: []const u8) !void {
+        // A varint-valued parameter must contain exactly one varint spanning
+        // its whole value field; trailing or missing octets are malformed
+        // (RFC 9000 §18 "a parameter value is malformed").
+        const exactVarint = struct {
+            fn call(value: []const u8) !u64 {
+                const d = varint.decode(value) catch return error.TransportParameterError;
+                if (d.len != value.len) return error.TransportParameterError;
+                return d.value;
+            }
+        }.call;
+
+        var have_iscid = false;
         var off: usize = 0;
         while (off < blob.len) {
-            const id_dec = try varint.decode(blob[off..]);
+            const id_dec = varint.decode(blob[off..]) catch return error.TransportParameterError;
             off += id_dec.len;
-            const len_dec = try varint.decode(blob[off..]);
+            const len_dec = varint.decode(blob[off..]) catch return error.TransportParameterError;
             off += len_dec.len;
             const value_len: usize = @intCast(len_dec.value);
-            if (off + value_len > blob.len) return error.InvalidTransportParam;
+            if (off + value_len > blob.len) return error.TransportParameterError;
             const value = blob[off .. off + value_len];
             off += value_len;
 
             switch (id_dec.value) {
-                TpId.original_destination_connection_id => {
-                    self.original_destination_connection_id = types.ConnectionId.init(value);
-                },
+                // Server-only parameters: a client MUST NOT send these
+                // (RFC 9000 §18.2). Receiving one is a TRANSPORT_PARAMETER_ERROR.
+                TpId.original_destination_connection_id,
+                TpId.stateless_reset_token,
+                TpId.preferred_address,
+                TpId.retry_source_connection_id,
+                => return error.TransportParameterError,
+
                 TpId.max_idle_timeout => {
-                    self.max_idle_timeout = (try varint.decode(value)).value;
+                    self.max_idle_timeout = try exactVarint(value);
                 },
                 TpId.max_udp_payload_size => {
-                    self.max_udp_payload_size = (try varint.decode(value)).value;
+                    const v = try exactVarint(value);
+                    // RFC 9000 §18.2: the minimum permitted value is 1200.
+                    if (v < 1200) return error.TransportParameterError;
+                    self.max_udp_payload_size = v;
                 },
                 TpId.initial_max_data => {
-                    self.initial_max_data = (try varint.decode(value)).value;
+                    self.initial_max_data = try exactVarint(value);
                 },
                 TpId.initial_max_stream_data_bidi_local => {
-                    self.initial_max_stream_data_bidi_local = (try varint.decode(value)).value;
+                    self.initial_max_stream_data_bidi_local = try exactVarint(value);
                 },
                 TpId.initial_max_stream_data_bidi_remote => {
-                    self.initial_max_stream_data_bidi_remote = (try varint.decode(value)).value;
+                    self.initial_max_stream_data_bidi_remote = try exactVarint(value);
                 },
                 TpId.initial_max_stream_data_uni => {
-                    self.initial_max_stream_data_uni = (try varint.decode(value)).value;
+                    self.initial_max_stream_data_uni = try exactVarint(value);
                 },
                 TpId.initial_max_streams_bidi => {
-                    self.initial_max_streams_bidi = (try varint.decode(value)).value;
+                    const v = try exactVarint(value);
+                    // RFC 9000 §18.2: a stream-count limit above 2^60 is invalid.
+                    if (v > (@as(u64, 1) << 60)) return error.TransportParameterError;
+                    self.initial_max_streams_bidi = v;
                 },
                 TpId.initial_max_streams_uni => {
-                    self.initial_max_streams_uni = (try varint.decode(value)).value;
+                    const v = try exactVarint(value);
+                    if (v > (@as(u64, 1) << 60)) return error.TransportParameterError;
+                    self.initial_max_streams_uni = v;
                 },
                 TpId.ack_delay_exponent => {
-                    const v = (try varint.decode(value)).value;
-                    self.ack_delay_exponent = @intCast(@min(v, 20));
+                    const v = try exactVarint(value);
+                    // RFC 9000 §18.2: values above 20 are invalid.
+                    if (v > 20) return error.TransportParameterError;
+                    self.ack_delay_exponent = @intCast(v);
                 },
                 TpId.max_ack_delay => {
-                    self.max_ack_delay = (try varint.decode(value)).value;
+                    const v = try exactVarint(value);
+                    // RFC 9000 §18.2: must be strictly less than 2^14 ms.
+                    if (v >= (@as(u64, 1) << 14)) return error.TransportParameterError;
+                    self.max_ack_delay = v;
                 },
                 TpId.disable_active_migration => {
+                    // A zero-length flag; any value octets are malformed.
+                    if (value.len != 0) return error.TransportParameterError;
                     self.disable_active_migration = true;
                 },
                 TpId.active_connection_id_limit => {
-                    self.active_connection_id_limit = (try varint.decode(value)).value;
+                    self.active_connection_id_limit = try exactVarint(value);
                 },
                 TpId.initial_source_connection_id => {
                     self.initial_source_connection_id = types.ConnectionId.init(value);
+                    have_iscid = true;
                 },
-                else => {}, // ignore unknown
+                else => {}, // unknown / GREASE parameters are ignored
             }
         }
+
+        // RFC 9000 §7.3: the client MUST include initial_source_connection_id.
+        if (!have_iscid) return error.TransportParameterError;
     }
 };
 
@@ -651,6 +691,17 @@ pub const Connection = struct {
     close_error: ?types.TransportError = null,
     /// Close reason phrase
     close_reason: ?[]const u8 = null,
+    /// When true, the pending close is an application (HTTP/3) error and the
+    /// CONNECTION_CLOSE frame must use type 0x1d (no triggering-frame field);
+    /// when false it is a QUIC transport error carried in a 0x1c frame.
+    close_is_app: bool = false,
+    /// CONNECTION_CLOSE has been serialized onto the wire once. Prevents the
+    /// send path from re-emitting it on every subsequent flight while the
+    /// connection lingers in the closing state (RFC 9000 §10.2).
+    close_sent: bool = false,
+    /// The peer's transport parameters have been parsed from the TLS handshake.
+    /// Guards against re-decoding the (immutable) blob on later flights.
+    peer_params_parsed: bool = false,
     /// Timer for idle timeout (in nanoseconds)
     idle_timeout_ns: u64 = 30 * std.time.ns_per_s,
     /// Last activity instant
@@ -1163,8 +1214,18 @@ pub const Connection = struct {
             // try to populate it. (We could track a "parsed" bool more
             // explicitly; for now, idempotent parsing is fine since the
             // blob doesn't change after the first ServerHello / ClientHello.)
-            if (self.peer_params.initial_max_data == 0) {
-                self.peer_params.decode(blob) catch return Error.ProtocolViolation;
+            if (!self.peer_params_parsed) {
+                self.peer_params.decode(blob) catch {
+                    // A malformed or illegal transport parameter is a
+                    // connection error of type TRANSPORT_PARAMETER_ERROR
+                    // (RFC 9000 §7.4). Emit CONNECTION_CLOSE, then abort the
+                    // handshake (the error is swallowed by the caller's
+                    // `catch false`, but the closing state drives the send
+                    // path to put the CONNECTION_CLOSE on the wire).
+                    self.close(.transport_parameter_error, "invalid transport parameter");
+                    return Error.ProtocolViolation;
+                };
+                self.peer_params_parsed = true;
                 // Hook the negotiated send window into flow control.
                 self.flow_control.max_data_send = self.peer_params.initial_max_data;
                 self.recovery.rtt.max_ack_delay = self.peer_params.max_ack_delay * std.time.ns_per_ms;
@@ -1254,6 +1315,21 @@ pub const Connection = struct {
 
         self.close_error = error_code;
         self.close_reason = reason;
+        self.close_is_app = false;
+        self.state = .closing;
+    }
+
+    /// Begin closing the connection with an HTTP/3 (application) error code.
+    /// The resulting CONNECTION_CLOSE is an application close (frame 0x1d),
+    /// which carries no triggering-frame field. `error_code` is the raw H3
+    /// error value (see protocol/http3.zig H3Error).
+    pub fn closeApp(self: *Connection, error_code: u64, reason: ?[]const u8) void {
+        if (self.state == .closed or self.state == .draining) {
+            return;
+        }
+        self.close_error = @enumFromInt(error_code);
+        self.close_reason = reason;
+        self.close_is_app = true;
         self.state = .closing;
     }
 
@@ -2103,6 +2179,98 @@ test "TransportParams: encode round-trips through decode" {
     const src_cid = src.initial_source_connection_id.?;
     const dst_cid = dst.initial_source_connection_id.?;
     try std.testing.expectEqualSlices(u8, src_cid.slice(), dst_cid.slice());
+}
+
+/// Test helper: assemble a transport-parameter TLV blob by hand so the
+/// negative cases below can craft precise malformed / illegal inputs.
+const TpTestBlob = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+    fn addRaw(self: *TpTestBlob, id: u64, value: []const u8) void {
+        self.len += varint.encode(self.buf[self.len..], id) catch unreachable;
+        self.len += varint.encode(self.buf[self.len..], value.len) catch unreachable;
+        @memcpy(self.buf[self.len .. self.len + value.len], value);
+        self.len += value.len;
+    }
+    fn addVarint(self: *TpTestBlob, id: u64, v: u64) void {
+        var vb: [8]u8 = undefined;
+        const n = varint.encode(&vb, v) catch unreachable;
+        self.addRaw(id, vb[0..n]);
+    }
+    /// Append a valid initial_source_connection_id (0x0f) so a blob is
+    /// otherwise legal and a negative case fails for its intended reason.
+    fn iscid(self: *TpTestBlob) void {
+        self.addRaw(0x0f, &[_]u8{ 0xaa, 0xbb, 0xcc, 0xdd });
+    }
+    fn blob(self: *const TpTestBlob) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+test "TransportParams.decode accepts a valid client blob" {
+    var b: TpTestBlob = .{};
+    b.iscid();
+    b.addVarint(0x04, 1 << 20); // initial_max_data
+    var tp: TransportParams = .{};
+    try tp.decode(b.blob());
+    try std.testing.expectEqual(@as(u64, 1 << 20), tp.initial_max_data);
+}
+
+test "TransportParams.decode rejects missing initial_source_connection_id" {
+    var b: TpTestBlob = .{};
+    b.addVarint(0x04, 1 << 20);
+    var tp: TransportParams = .{};
+    try std.testing.expectError(error.TransportParameterError, tp.decode(b.blob()));
+}
+
+test "TransportParams.decode rejects a server-only parameter from a client" {
+    // original_destination_connection_id (0x00) is server-only (RFC 9000 §18.2).
+    var b: TpTestBlob = .{};
+    b.iscid();
+    b.addRaw(0x00, &[_]u8{ 0x01, 0x02, 0x03, 0x04 });
+    var tp: TransportParams = .{};
+    try std.testing.expectError(error.TransportParameterError, tp.decode(b.blob()));
+}
+
+test "TransportParams.decode rejects out-of-range scalar parameters" {
+    { // ack_delay_exponent > 20
+        var b: TpTestBlob = .{};
+        b.iscid();
+        b.addVarint(0x0a, 21);
+        var tp: TransportParams = .{};
+        try std.testing.expectError(error.TransportParameterError, tp.decode(b.blob()));
+    }
+    { // max_ack_delay >= 2^14
+        var b: TpTestBlob = .{};
+        b.iscid();
+        b.addVarint(0x0b, 1 << 14);
+        var tp: TransportParams = .{};
+        try std.testing.expectError(error.TransportParameterError, tp.decode(b.blob()));
+    }
+    { // max_udp_payload_size < 1200
+        var b: TpTestBlob = .{};
+        b.iscid();
+        b.addVarint(0x03, 1199);
+        var tp: TransportParams = .{};
+        try std.testing.expectError(error.TransportParameterError, tp.decode(b.blob()));
+    }
+    { // initial_max_streams_bidi > 2^60
+        var b: TpTestBlob = .{};
+        b.iscid();
+        b.addVarint(0x08, (1 << 60) + 1);
+        var tp: TransportParams = .{};
+        try std.testing.expectError(error.TransportParameterError, tp.decode(b.blob()));
+    }
+}
+
+test "TransportParams.decode rejects a malformed parameter value" {
+    // initial_max_data declared length 2 but holding a 1-byte varint (5) plus
+    // a trailing junk octet: the value does not span exactly one varint.
+    var b: TpTestBlob = .{};
+    b.iscid();
+    b.addRaw(0x04, &[_]u8{ 0x05, 0x00 });
+    var tp: TransportParams = .{};
+    try std.testing.expectError(error.TransportParameterError, tp.decode(b.blob()));
 }
 
 test "CryptoReassembly: in-order writes" {
