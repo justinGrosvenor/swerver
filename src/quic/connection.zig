@@ -54,6 +54,7 @@ pub const Error = error{
     HandshakeFailed,
     InvalidPacket,
     CryptoError,
+    CryptoBufferExceeded,
     OutOfMemory,
     TlsError,
 };
@@ -1158,7 +1159,10 @@ pub const Connection = struct {
     /// for each parsed CRYPTO frame.
     pub fn ingestCryptoFrame(self: *Connection, space: types.PacketNumberSpace, offset: u64, data: []const u8) Error!void {
         const reasm = self.cryptoReassembly(space);
-        reasm.write(offset, data) catch return Error.ProtocolViolation;
+        // RFC 9000 §7.5: CRYPTO data buffered past the reassembly limit is a
+        // CRYPTO_BUFFER_EXCEEDED connection error. write() fails only when the
+        // data runs past the fixed reassembly window, so that is exactly this.
+        reasm.write(offset, data) catch return Error.CryptoBufferExceeded;
         const ready = reasm.drainContiguous();
         if (ready.len > 0) {
             try self.feedCryptoData(space, ready);

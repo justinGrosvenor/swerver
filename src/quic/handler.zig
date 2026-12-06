@@ -403,6 +403,14 @@ pub const Handler = struct {
             packet_len,
         ) catch return Error.InvalidPacket;
 
+        // RFC 9000 §17.2: the two reserved bits (0x0c) of a long-header packet
+        // must be zero once header protection is removed. A non-zero value is a
+        // PROTOCOL_VIOLATION.
+        if (decrypt_buf[0] & 0x0c != 0) {
+            conn.close(.protocol_violation, "reserved bits set in long header");
+            return;
+        }
+
         // Dedupe: if we've already processed this packet number, just
         // mark it as received again (so the ACK still goes out) and
         // return. Reprocessing a duplicate would re-emit application
@@ -431,7 +439,12 @@ pub const Handler = struct {
         var offset: usize = 0;
 
         while (offset < payload.len) {
-            const result = frame.parseFrame(payload[offset..]) catch return Error.InvalidPacket;
+            const result = frame.parseFrame(payload[offset..]) catch {
+                // A malformed or truncated frame is a FRAME_ENCODING_ERROR
+                // (RFC 9000 §12.4).
+                conn.close(.frame_encoding_error, "malformed frame in handshake");
+                return;
+            };
             offset += result.consumed;
 
             switch (result.frame) {
@@ -445,10 +458,29 @@ pub const Handler = struct {
                     // per-level reassembly buffer; it will feed any new
                     // contiguous prefix to TLS via feedCryptoData.
                     conn.ingestCryptoFrame(space, crypto_frame.offset, crypto_frame.data) catch |err| {
+                        if (err == connection.Error.CryptoBufferExceeded) {
+                            conn.close(.crypto_buffer_exceeded, "CRYPTO data past reassembly limit");
+                            return;
+                        }
                         std.log.debug("QUIC crypto reassembly failed: {}", .{err});
                     };
                 },
-                else => {}, // Ignore other frame types in Initial/Handshake
+                .connection_close => |close_frame| {
+                    conn.processConnectionClose(close_frame.error_code, close_frame.reason_phrase);
+                },
+                .unknown => {
+                    // RFC 9000 §12.4: an unknown frame type is a FRAME_ENCODING_ERROR.
+                    conn.close(.frame_encoding_error, "unknown frame type in handshake");
+                    return;
+                },
+                else => {
+                    // RFC 9000 §12.4 / §17.2: Initial and Handshake packets may
+                    // carry only CRYPTO, ACK, PING, PADDING, and CONNECTION_CLOSE
+                    // frames. Any other frame type (STREAM, PATH_CHALLENGE,
+                    // DATA_BLOCKED, ...) is a PROTOCOL_VIOLATION.
+                    conn.close(.protocol_violation, "frame not permitted in handshake packet");
+                    return;
+                },
             }
         }
     }
@@ -510,6 +542,14 @@ pub const Handler = struct {
             });
             return;
         };
+
+        // RFC 9000 §17.3.1: the reserved bits (0x18) of a short-header packet
+        // must be zero once header protection is removed. A non-zero value is a
+        // PROTOCOL_VIOLATION.
+        if (decrypt_buf[0] & 0x18 != 0) {
+            conn.close(.protocol_violation, "reserved bits set in short header");
+            return;
+        }
 
         // Dedupe: drop duplicates after marking ack_needed so the
         // retransmit still gets ACKed but doesn't fire HTTP/3 events
@@ -634,6 +674,13 @@ pub const Handler = struct {
                     conn.addPeerConnectionId(new_cid);
                 },
                 .retire_connection_id => |retire| {
+                    // RFC 9000 §19.16: a sequence number greater than any we
+                    // have issued (our_cid_seq is the highest issued) refers to
+                    // a connection ID that never existed: PROTOCOL_VIOLATION.
+                    if (retire.sequence_number > conn.our_cid_seq) {
+                        conn.close(.protocol_violation, "RETIRE_CONNECTION_ID for an unissued sequence number");
+                        return;
+                    }
                     conn.retireConnectionId(retire.sequence_number);
                 },
                 .new_token => {
@@ -1716,6 +1763,34 @@ test "processFrames: NEW_CONNECTION_ID with a zero-length CID closes with FRAME_
     payload[3] = 0x00; // CID length = 0
     try Handler.processFrames(&conn, &payload);
     try std.testing.expectEqual(types.TransportError.frame_encoding_error, conn.close_error.?);
+}
+
+test "processFrames: RETIRE_CONNECTION_ID for an unissued sequence closes with PROTOCOL_VIOLATION" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // RETIRE_CONNECTION_ID (0x19) with sequence number 5; we issued only seq 0.
+    try Handler.processFrames(&conn, &[_]u8{ 0x19, 0x05 });
+    try std.testing.expectEqual(types.TransportError.protocol_violation, conn.close_error.?);
+}
+
+test "processCryptoFrames: a frame not allowed in a handshake packet closes with PROTOCOL_VIOLATION" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // PATH_CHALLENGE (0x1a) with its 8 data bytes is not permitted in Initial
+    // or Handshake packets.
+    try Handler.processCryptoFrames(&conn, &[_]u8{ 0x1a, 1, 2, 3, 4, 5, 6, 7, 8 }, types.PacketNumberSpace.handshake);
+    try std.testing.expectEqual(types.TransportError.protocol_violation, conn.close_error.?);
+}
+
+test "processCryptoFrames: CRYPTO past the reassembly limit closes with CRYPTO_BUFFER_EXCEEDED" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // CRYPTO (0x06) at offset 20000 (> the 16 KiB reassembly window), length 1.
+    try Handler.processCryptoFrames(&conn, &[_]u8{ 0x06, 0x80, 0x00, 0x4e, 0x20, 0x01, 0xaa }, types.PacketNumberSpace.initial);
+    try std.testing.expectEqual(types.TransportError.crypto_buffer_exceeded, conn.close_error.?);
 }
 
 test "buildShortPacket pad_to produces an exact-size, decryptable STREAM packet (GSO segment)" {
