@@ -596,12 +596,22 @@ pub const Handler = struct {
                 },
                 .stream => |stream_frame| {
                     try processStreamFrame(conn, stream_frame);
+                    if (conn.state == .closing) return;
                 },
                 .max_data => |max_data| {
                     conn.processMaxDataFrame(max_data.maximum_data);
                 },
                 .max_stream_data => |max_stream_data| {
-                    if (conn.getStream(max_stream_data.stream_id)) |s| {
+                    const sid = max_stream_data.stream_id;
+                    // RFC 9000 §19.10: MAX_STREAM_DATA grants us send credit, so
+                    // it is illegal for a receive-only stream (client-initiated
+                    // unidirectional, id % 4 == 2), or for a server-initiated
+                    // stream we never created: STREAM_STATE_ERROR.
+                    if (sid % 4 == 2 or (sid % 2 == 1 and conn.getStream(sid) == null)) {
+                        conn.close(.stream_state_error, "MAX_STREAM_DATA for a receive-only or uncreated stream");
+                        return;
+                    }
+                    if (conn.getStream(sid)) |s| {
                         s.updateSendLimit(max_stream_data.maximum_stream_data);
                     }
                 },
@@ -635,6 +645,13 @@ pub const Handler = struct {
                     conn.onHandshakeComplete();
                 },
                 .reset_stream => |reset| {
+                    // RFC 9000 §19.4: RESET_STREAM for a send-only stream (a
+                    // server-initiated unidirectional stream, id % 4 == 3, which
+                    // the client cannot write) is a STREAM_STATE_ERROR.
+                    if (reset.stream_id % 4 == 3) {
+                        conn.close(.stream_state_error, "RESET_STREAM for a send-only stream");
+                        return;
+                    }
                     // Surface the reset so a WASM filter parked on this stream
                     // (E2b) is released; the host_call table no-ops when nothing
                     // is parked on it.
@@ -646,6 +663,13 @@ pub const Handler = struct {
                     }
                 },
                 .stop_sending => |stop| {
+                    // RFC 9000 §19.5: STOP_SENDING for a locally-initiated
+                    // (server) stream that was never created is a
+                    // STREAM_STATE_ERROR.
+                    if (stop.stream_id % 2 == 1 and conn.getStream(stop.stream_id) == null) {
+                        conn.close(.stream_state_error, "STOP_SENDING for an uncreated stream");
+                        return;
+                    }
                     // Peer asked us to stop sending: treat like a reset for park
                     // release (the response we'd resume into is unwanted).
                     conn.recordResetStream(stop.stream_id);
@@ -710,6 +734,16 @@ pub const Handler = struct {
 
     /// Process a STREAM frame
     fn processStreamFrame(conn: *connection.Connection, stream_frame: frame.StreamFrame) Error!void {
+        // RFC 9000 §19.8: receiving a STREAM frame for a server-initiated stream
+        // is a STREAM_STATE_ERROR. A server-initiated unidirectional stream
+        // (id % 4 == 3) is send-only for us, and a server-initiated bidi stream
+        // (id % 4 == 1) is one we would have had to open ourselves; swerver
+        // opens neither, so any odd (server-initiated) stream id is illegal here.
+        if (stream_frame.stream_id % 2 == 1) {
+            conn.close(.stream_state_error, "STREAM frame on a server-initiated stream");
+            return;
+        }
+
         // ---- Fast path: single-frame GET with FIN ----
         //
         // For the overwhelmingly common case — a new peer-initiated bidi
@@ -1791,6 +1825,51 @@ test "processCryptoFrames: CRYPTO past the reassembly limit closes with CRYPTO_B
     // CRYPTO (0x06) at offset 20000 (> the 16 KiB reassembly window), length 1.
     try Handler.processCryptoFrames(&conn, &[_]u8{ 0x06, 0x80, 0x00, 0x4e, 0x20, 0x01, 0xaa }, types.PacketNumberSpace.initial);
     try std.testing.expectEqual(types.TransportError.crypto_buffer_exceeded, conn.close_error.?);
+}
+
+test "processFrames: STREAM frame on a server-initiated stream closes with STREAM_STATE_ERROR" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // STREAM (0x08) on stream id 3 (server-initiated unidirectional).
+    try Handler.processFrames(&conn, &[_]u8{ 0x08, 0x03, 0xaa });
+    try std.testing.expectEqual(types.TransportError.stream_state_error, conn.close_error.?);
+}
+
+test "processFrames: RESET_STREAM for a send-only stream closes with STREAM_STATE_ERROR" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // RESET_STREAM (0x04) for stream id 3 (send-only, server uni): id, err, final size.
+    try Handler.processFrames(&conn, &[_]u8{ 0x04, 0x03, 0x00, 0x00 });
+    try std.testing.expectEqual(types.TransportError.stream_state_error, conn.close_error.?);
+}
+
+test "processFrames: STOP_SENDING for an uncreated stream closes with STREAM_STATE_ERROR" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // STOP_SENDING (0x05) for stream id 1 (server-initiated, never created): id, err.
+    try Handler.processFrames(&conn, &[_]u8{ 0x05, 0x01, 0x00 });
+    try std.testing.expectEqual(types.TransportError.stream_state_error, conn.close_error.?);
+}
+
+test "processFrames: MAX_STREAM_DATA for a receive-only stream closes with STREAM_STATE_ERROR" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // MAX_STREAM_DATA (0x11) for stream id 2 (client uni, receive-only): id, limit.
+    try Handler.processFrames(&conn, &[_]u8{ 0x11, 0x02, 0x10 });
+    try std.testing.expectEqual(types.TransportError.stream_state_error, conn.close_error.?);
+}
+
+test "processFrames: MAX_STREAM_DATA for an uncreated server stream closes with STREAM_STATE_ERROR" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // MAX_STREAM_DATA (0x11) for stream id 1 (server-initiated, never created).
+    try Handler.processFrames(&conn, &[_]u8{ 0x11, 0x01, 0x10 });
+    try std.testing.expectEqual(types.TransportError.stream_state_error, conn.close_error.?);
 }
 
 test "buildShortPacket pad_to produces an exact-size, decryptable STREAM packet (GSO segment)" {

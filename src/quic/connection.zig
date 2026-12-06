@@ -1313,7 +1313,10 @@ pub const Connection = struct {
 
     /// Initiate connection close
     pub fn close(self: *Connection, error_code: types.TransportError, reason: ?[]const u8) void {
-        if (self.state == .closed or self.state == .draining) {
+        // First close wins: once we are closing/draining/closed the error code
+        // is fixed, so detection code can call close() and keep processing
+        // without a later frame overwriting the reported reason.
+        if (self.state == .closed or self.state == .draining or self.state == .closing) {
             return;
         }
 
@@ -1328,7 +1331,7 @@ pub const Connection = struct {
     /// which carries no triggering-frame field. `error_code` is the raw H3
     /// error value (see protocol/http3.zig H3Error).
     pub fn closeApp(self: *Connection, error_code: u64, reason: ?[]const u8) void {
-        if (self.state == .closed or self.state == .draining) {
+        if (self.state == .closed or self.state == .draining or self.state == .closing) {
             return;
         }
         self.close_error = @enumFromInt(error_code);
