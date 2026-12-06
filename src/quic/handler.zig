@@ -529,10 +529,23 @@ pub const Handler = struct {
 
     /// Process all frames in a decrypted packet payload
     fn processFrames(conn: *connection.Connection, payload: []const u8) Error!void {
+        // RFC 9000 §12.4: a packet that contains no frames is a connection
+        // error of type PROTOCOL_VIOLATION. Detection-then-close (not an
+        // error return) lets the caller's send path emit the CONNECTION_CLOSE.
+        if (payload.len == 0) {
+            conn.close(.protocol_violation, "packet with no frames");
+            return;
+        }
+
         var offset: usize = 0;
 
         while (offset < payload.len) {
-            const result = frame.parseFrame(payload[offset..]) catch return Error.InvalidPacket;
+            const result = frame.parseFrame(payload[offset..]) catch {
+                // A malformed or truncated frame is a FRAME_ENCODING_ERROR
+                // (RFC 9000 §12.4).
+                conn.close(.frame_encoding_error, "malformed frame");
+                return;
+            };
             offset += result.consumed;
 
             switch (result.frame) {
@@ -553,6 +566,12 @@ pub const Handler = struct {
                     }
                 },
                 .max_streams => |max_streams| {
+                    // RFC 9000 §19.11: a Maximum Streams value above 2^60 is
+                    // invalid (it exceeds the encodable stream-ID space).
+                    if (max_streams.maximum_streams > (@as(u64, 1) << 60)) {
+                        conn.close(.frame_encoding_error, "MAX_STREAMS limit too large");
+                        return;
+                    }
                     // Update stream limits
                     if (conn.stream_manager) |*mgr| {
                         if (max_streams.bidirectional) {
@@ -566,10 +585,14 @@ pub const Handler = struct {
                     conn.processConnectionClose(close_frame.error_code, close_frame.reason_phrase);
                 },
                 .handshake_done => {
-                    // Server confirms handshake complete
-                    if (!conn.is_server) {
-                        conn.onHandshakeComplete();
+                    // RFC 9000 §19.20: HANDSHAKE_DONE is sent only by the
+                    // server. A server that receives one has a misbehaving
+                    // peer: PROTOCOL_VIOLATION. A client acts on it.
+                    if (conn.is_server) {
+                        conn.close(.protocol_violation, "HANDSHAKE_DONE from client");
+                        return;
                     }
+                    conn.onHandshakeComplete();
                 },
                 .reset_stream => |reset| {
                     // Surface the reset so a WASM filter parked on this stream
@@ -599,12 +622,41 @@ pub const Handler = struct {
                     conn.validatePathResponse(response_frame.data);
                 },
                 .new_connection_id => |new_cid| {
+                    // RFC 9000 §19.15: a zero-length connection ID, or a
+                    // Retire Prior To greater than the Sequence Number, is a
+                    // FRAME_ENCODING_ERROR.
+                    if (new_cid.connection_id.len == 0 or
+                        new_cid.retire_prior_to > new_cid.sequence_number)
+                    {
+                        conn.close(.frame_encoding_error, "invalid NEW_CONNECTION_ID");
+                        return;
+                    }
                     conn.addPeerConnectionId(new_cid);
                 },
                 .retire_connection_id => |retire| {
                     conn.retireConnectionId(retire.sequence_number);
                 },
-                else => {}, // Ignore other frame types for now
+                .new_token => {
+                    // RFC 9000 §19.7: NEW_TOKEN is sent only by servers.
+                    // Receiving one as a server is a PROTOCOL_VIOLATION.
+                    conn.close(.protocol_violation, "NEW_TOKEN from client");
+                    return;
+                },
+                .streams_blocked => |sb| {
+                    // RFC 9000 §19.14: a Maximum Streams value above 2^60 is
+                    // invalid (FRAME_ENCODING_ERROR is a permitted response).
+                    if (sb.maximum_streams > (@as(u64, 1) << 60)) {
+                        conn.close(.frame_encoding_error, "STREAMS_BLOCKED limit too large");
+                        return;
+                    }
+                },
+                .unknown => {
+                    // RFC 9000 §12.4: an unknown frame type is a
+                    // FRAME_ENCODING_ERROR.
+                    conn.close(.frame_encoding_error, "unknown frame type");
+                    return;
+                },
+                else => {}, // DATA_BLOCKED / STREAM_DATA_BLOCKED / CRYPTO: no action
             }
         }
     }
@@ -1591,6 +1643,79 @@ test "buildResponseFlight emits a 1-RTT CONNECTION_CLOSE when the connection is 
         }
     }
     try std.testing.expect(saw_close);
+}
+
+fn closingConnForTest(allocator: std.mem.Allocator) connection.Connection {
+    const peer_cid = types.ConnectionId.init(&[_]u8{ 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8 });
+    return connection.Connection.init(allocator, true, peer_cid);
+}
+
+test "processFrames: empty payload closes with PROTOCOL_VIOLATION" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    try Handler.processFrames(&conn, &[_]u8{});
+    try std.testing.expectEqual(connection.State.closing, conn.state);
+    try std.testing.expectEqual(types.TransportError.protocol_violation, conn.close_error.?);
+}
+
+test "processFrames: unknown frame type closes with FRAME_ENCODING_ERROR" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // 0x2a is an unassigned frame type.
+    try Handler.processFrames(&conn, &[_]u8{0x2a});
+    try std.testing.expectEqual(types.TransportError.frame_encoding_error, conn.close_error.?);
+}
+
+test "processFrames: HANDSHAKE_DONE from a client closes with PROTOCOL_VIOLATION" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    try Handler.processFrames(&conn, &[_]u8{0x1e}); // HANDSHAKE_DONE
+    try std.testing.expectEqual(types.TransportError.protocol_violation, conn.close_error.?);
+}
+
+test "processFrames: NEW_TOKEN from a client closes with PROTOCOL_VIOLATION" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // NEW_TOKEN (0x07): token length 1, one token byte.
+    try Handler.processFrames(&conn, &[_]u8{ 0x07, 0x01, 0xaa });
+    try std.testing.expectEqual(types.TransportError.protocol_violation, conn.close_error.?);
+}
+
+test "processFrames: MAX_STREAMS above 2^60 closes with FRAME_ENCODING_ERROR" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // MAX_STREAMS bidi (0x12) with Maximum Streams = 2^60 + 1 (8-byte varint).
+    try Handler.processFrames(&conn, &[_]u8{ 0x12, 0xd0, 0, 0, 0, 0, 0, 0, 1 });
+    try std.testing.expectEqual(types.TransportError.frame_encoding_error, conn.close_error.?);
+}
+
+test "processFrames: STREAMS_BLOCKED above 2^60 closes with FRAME_ENCODING_ERROR" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // STREAMS_BLOCKED bidi (0x16) with Maximum Streams = 2^60 + 1.
+    try Handler.processFrames(&conn, &[_]u8{ 0x16, 0xd0, 0, 0, 0, 0, 0, 0, 1 });
+    try std.testing.expectEqual(types.TransportError.frame_encoding_error, conn.close_error.?);
+}
+
+test "processFrames: NEW_CONNECTION_ID with a zero-length CID closes with FRAME_ENCODING_ERROR" {
+    if (!build_options.enable_http3) return;
+    var conn = closingConnForTest(std.testing.allocator);
+    defer conn.deinit();
+    // NEW_CONNECTION_ID (0x18): seq=1, retire_prior_to=0, CID length 0,
+    // then a 16-byte stateless reset token (zeros).
+    var payload: [20]u8 = [_]u8{0} ** 20;
+    payload[0] = 0x18;
+    payload[1] = 0x01; // sequence_number
+    payload[2] = 0x00; // retire_prior_to
+    payload[3] = 0x00; // CID length = 0
+    try Handler.processFrames(&conn, &payload);
+    try std.testing.expectEqual(types.TransportError.frame_encoding_error, conn.close_error.?);
 }
 
 test "buildShortPacket pad_to produces an exact-size, decryptable STREAM packet (GSO segment)" {
