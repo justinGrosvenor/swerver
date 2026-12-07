@@ -222,6 +222,10 @@ pub const Stack = struct {
     /// QUIC layer (Connection.processHttp3Stream) reads this after an ingest
     /// error and closes the connection with it. null means no H3 error.
     conn_error_code: ?u64 = null,
+    /// Identifier of the most recent GOAWAY received from the peer. Per RFC
+    /// 9114 §5.2 a later GOAWAY MUST NOT carry a larger identifier; a larger
+    /// one is an H3_ID_ERROR. null until the first GOAWAY.
+    peer_goaway_id: ?u64 = null,
     /// Our SETTINGS
     settings: Settings,
     /// Event buffer. `clearRetainingCapacity` is called once per QUIC
@@ -578,6 +582,26 @@ pub const Stack = struct {
         return null;
     }
 
+    /// Validate the parameters of a peer SETTINGS frame per RFC 9114 §7.2.4.1
+    /// and §11.2.2. Returns H3_SETTINGS_ERROR when a parameter uses an HTTP/2-only
+    /// identifier (0x02..0x05, reserved in HTTP/3) or when any identifier is
+    /// repeated within the frame; null when every parameter is acceptable.
+    fn validateSettings(params: []const frame.SettingsParam) ?u64 {
+        for (params, 0..) |p, i| {
+            // HTTP/2 SETTINGS identifiers with no HTTP/3 meaning are reserved
+            // and MUST NOT appear: ENABLE_PUSH (0x2), MAX_CONCURRENT_STREAMS
+            // (0x3), INITIAL_WINDOW_SIZE (0x4), MAX_FRAME_SIZE (0x5). Note 0x6
+            // is MAX_FIELD_SECTION_SIZE in HTTP/3 and is allowed.
+            if (p.id >= 0x02 and p.id <= 0x05) return H3_SETTINGS_ERROR;
+            // A given identifier MUST NOT occur more than once.
+            var j: usize = 0;
+            while (j < i) : (j += 1) {
+                if (params[j].id == p.id) return H3_SETTINGS_ERROR;
+            }
+        }
+        return null;
+    }
+
     fn processRequestStream(
         self: *Stack,
         stream_id: u64,
@@ -698,13 +722,31 @@ pub const Stack = struct {
 
             offset += parse_result.consumed;
 
+            // RFC 9114 §6.2.1 / §7.2.4.2: the SETTINGS frame MUST be the first
+            // frame on the control stream. Any other frame type received before
+            // SETTINGS is a connection error of type H3_MISSING_SETTINGS. (The
+            // DATA/HEADERS/PUSH_PROMISE frame-type rule below is more specific
+            // and h3spec sends a valid SETTINGS before exercising it.)
+            if (std.meta.activeTag(parse_result.frame) != .settings and !self.peer_settings_received) {
+                self.conn_error_code = H3_MISSING_SETTINGS;
+                return error.ConnectionError;
+            }
+
             switch (parse_result.frame) {
                 .settings => |s| {
-                    // RFC 9114 §7.2.4: "If an endpoint receives a second
-                    // SETTINGS frame on the control stream, the endpoint
-                    // MUST respond with a connection error of type
-                    // H3_FRAME_UNEXPECTED."
-                    if (self.peer_settings_received) return error.ConnectionError;
+                    // RFC 9114 §7.2.4: a second SETTINGS frame on the control
+                    // stream is a connection error of type H3_FRAME_UNEXPECTED.
+                    if (self.peer_settings_received) {
+                        self.conn_error_code = H3_FRAME_UNEXPECTED;
+                        return error.ConnectionError;
+                    }
+
+                    // RFC 9114 §7.2.4.1 / §11.2.2: reject HTTP/2-only setting
+                    // identifiers and any duplicated identifier (H3_SETTINGS_ERROR).
+                    if (validateSettings(s.getParams())) |code| {
+                        self.conn_error_code = code;
+                        return error.ConnectionError;
+                    }
 
                     var event = SettingsEvent{
                         .qpack_max_table_capacity = 0,
@@ -729,27 +771,28 @@ pub const Stack = struct {
                     // PUSH_PROMISE frames are not permitted on the control
                     // stream. Receipt MUST be treated as a connection error
                     // of type H3_FRAME_UNEXPECTED.
+                    self.conn_error_code = H3_FRAME_UNEXPECTED;
                     return error.ConnectionError;
                 },
                 .goaway => |g| {
-                    // RFC 9114 §6.2.1: SETTINGS must be the first frame on
-                    // the control stream; any other frame before it is
-                    // H3_MISSING_SETTINGS.
-                    if (!self.peer_settings_received) return error.ConnectionError;
-
+                    // RFC 9114 §5.2: a GOAWAY identifier MUST NOT be larger
+                    // than any previously received; a larger one is H3_ID_ERROR.
+                    if (self.peer_goaway_id) |prev| {
+                        if (g.stream_id > prev) {
+                            self.conn_error_code = H3_ID_ERROR;
+                            return error.ConnectionError;
+                        }
+                    }
+                    self.peer_goaway_id = g.stream_id;
                     self.events.append(self.allocator,.{
                         .goaway = .{ .stream_id = g.stream_id },
                     }) catch return error.BufferTooSmall;
                 },
                 .cancel_push, .max_push_id, .unknown => {
-                    // RFC 9114 §6.2.1: SETTINGS must be the first frame on
-                    // the control stream; any other frame that precedes it
-                    // is H3_MISSING_SETTINGS. After SETTINGS, unknown /
-                    // reserved frame types are allowed (for greasing, per
-                    // §7.2.8) and silently ignored; cancel_push and
-                    // max_push_id are valid control-stream frames that we
-                    // currently do not forward to the server.
-                    if (!self.peer_settings_received) return error.ConnectionError;
+                    // After SETTINGS, unknown / reserved frame types are allowed
+                    // for greasing (§7.2.8) and silently ignored; cancel_push and
+                    // max_push_id are valid control-stream frames that we do not
+                    // forward (swerver advertises no push support).
                 },
             }
         }
@@ -1788,4 +1831,92 @@ test "validateRequestHeaders: CONNECT omits scheme and path" {
         .{ .name = ":authority", .value = "example.com:443" },
     };
     try std.testing.expect(Stack.validateRequestHeaders(&h) == null);
+}
+
+test "validateSettings: valid HTTP/3 parameters are accepted" {
+    const params = [_]frame.SettingsParam{
+        .{ .id = 0x01, .value = 0 },
+        .{ .id = 0x06, .value = 16384 },
+        .{ .id = 0x07, .value = 0 },
+    };
+    try std.testing.expect(Stack.validateSettings(&params) == null);
+}
+
+test "validateSettings: HTTP/2-only setting id is H3_SETTINGS_ERROR" {
+    inline for (.{ 0x02, 0x03, 0x04, 0x05 }) |bad| {
+        const params = [_]frame.SettingsParam{.{ .id = bad, .value = 1 }};
+        try std.testing.expectEqual(@as(?u64, H3_SETTINGS_ERROR), Stack.validateSettings(&params));
+    }
+}
+
+test "validateSettings: duplicate setting id is H3_SETTINGS_ERROR" {
+    const params = [_]frame.SettingsParam{
+        .{ .id = 0x06, .value = 16384 },
+        .{ .id = 0x06, .value = 8192 },
+    };
+    try std.testing.expectEqual(@as(?u64, H3_SETTINGS_ERROR), Stack.validateSettings(&params));
+}
+
+test "control stream: a non-SETTINGS first frame is H3_MISSING_SETTINGS" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    var buf: [64]u8 = undefined;
+    buf[0] = 0x00; // UniStreamType.control
+    const glen = try frame.writeGoawayFrame(buf[1..], 0);
+    try std.testing.expectError(error.ConnectionError, stack.ingest(2, buf[0 .. 1 + glen], false));
+    try std.testing.expectEqual(@as(?u64, H3_MISSING_SETTINGS), stack.conn_error_code);
+}
+
+test "control stream: a second SETTINGS frame is H3_FRAME_UNEXPECTED" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    var buf: [128]u8 = undefined;
+    buf[0] = 0x00;
+    const params = [_]frame.SettingsParam{.{ .id = 0x01, .value = 0 }};
+    const s1 = try frame.writeSettingsFrame(buf[1..], &params);
+    const s2 = try frame.writeSettingsFrame(buf[1 + s1 ..], &params);
+    try std.testing.expectError(error.ConnectionError, stack.ingest(2, buf[0 .. 1 + s1 + s2], false));
+    try std.testing.expectEqual(@as(?u64, H3_FRAME_UNEXPECTED), stack.conn_error_code);
+}
+
+test "control stream: a DATA frame is H3_FRAME_UNEXPECTED" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    var buf: [128]u8 = undefined;
+    const plen = try encodeControlStreamPrologue(&buf);
+    const dlen = try frame.writeDataFrame(buf[plen..], "x");
+    try std.testing.expectError(error.ConnectionError, stack.ingest(2, buf[0 .. plen + dlen], false));
+    try std.testing.expectEqual(@as(?u64, H3_FRAME_UNEXPECTED), stack.conn_error_code);
+}
+
+test "control stream: an HTTP/2 setting id is H3_SETTINGS_ERROR" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    var buf: [64]u8 = undefined;
+    buf[0] = 0x00;
+    const params = [_]frame.SettingsParam{.{ .id = 0x03, .value = 100 }};
+    const slen = try frame.writeSettingsFrame(buf[1..], &params);
+    try std.testing.expectError(error.ConnectionError, stack.ingest(2, buf[0 .. 1 + slen], false));
+    try std.testing.expectEqual(@as(?u64, H3_SETTINGS_ERROR), stack.conn_error_code);
+}
+
+test "control stream: an increasing GOAWAY id is H3_ID_ERROR" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    var buf: [128]u8 = undefined;
+    const plen = try encodeControlStreamPrologue(&buf);
+    const g1 = try frame.writeGoawayFrame(buf[plen..], 4);
+    const g2 = try frame.writeGoawayFrame(buf[plen + g1 ..], 8);
+    try std.testing.expectError(error.ConnectionError, stack.ingest(2, buf[0 .. plen + g1 + g2], false));
+    try std.testing.expectEqual(@as(?u64, H3_ID_ERROR), stack.conn_error_code);
 }
