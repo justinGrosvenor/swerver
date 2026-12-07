@@ -856,6 +856,10 @@ pub const Stack = struct {
         }
 
         const result = self.qpack_decoder.processEncoderStream(data) catch {
+            // RFC 9204 §8.3: an error processing an encoder-stream instruction
+            // (e.g. a Set Dynamic Table Capacity above the limit we advertised)
+            // is a connection error of type QPACK_ENCODER_STREAM_ERROR.
+            self.conn_error_code = QPACK_ENCODER_STREAM_ERROR;
             return error.QpackError;
         };
 
@@ -873,6 +877,10 @@ pub const Stack = struct {
         }
 
         _ = self.qpack_encoder.processDecoderStream(data) catch {
+            // RFC 9204 §8.3: an invalid decoder-stream instruction (e.g. an
+            // Insert Count Increment of 0) is a connection error of type
+            // QPACK_DECODER_STREAM_ERROR.
+            self.conn_error_code = QPACK_DECODER_STREAM_ERROR;
             return error.QpackError;
         };
 
@@ -2015,4 +2023,43 @@ test "uni stream: a control stream closed on its first frame is H3_CLOSED_CRITIC
     // SETTINGS plus FIN on the very first frame of the control stream.
     try std.testing.expectError(error.ConnectionError, stack.ingest(2, buf[0..total], true));
     try std.testing.expectEqual(@as(?u64, H3_CLOSED_CRITICAL_STREAM), stack.conn_error_code);
+}
+
+test "qpack request headers: a bad static index is QPACK_DECOMPRESSION_FAILED" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    // HEADERS frame (type 0x01, len 4) whose QPACK field section is
+    // [RIC=0][Base=0][Indexed Field Line, static, index 100] — index 100 is
+    // past the static table, so decode fails.
+    const h = [_]u8{ 0x01, 0x04, 0x00, 0x00, 0xff, 0x25 };
+    try std.testing.expectError(error.QpackError, stack.ingest(0, &h, true));
+    try std.testing.expectEqual(@as(?u64, QPACK_DECOMPRESSION_FAILED), stack.conn_error_code);
+}
+
+test "qpack encoder stream: capacity above the advertised limit is QPACK_ENCODER_STREAM_ERROR" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    var enc = qpack.Encoder.init(4096);
+    var instr: [8]u8 = undefined;
+    const ilen = try enc.buildSetCapacity(&instr, 100); // stack advertised capacity 0
+    var buf: [16]u8 = undefined;
+    buf[0] = 0x02; // UniStreamType.qpack_encoder
+    @memcpy(buf[1 .. 1 + ilen], instr[0..ilen]);
+    try std.testing.expectError(error.QpackError, stack.ingest(10, buf[0 .. 1 + ilen], false));
+    try std.testing.expectEqual(@as(?u64, QPACK_ENCODER_STREAM_ERROR), stack.conn_error_code);
+}
+
+test "qpack decoder stream: Insert Count Increment of 0 is QPACK_DECODER_STREAM_ERROR" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    // UniStreamType.qpack_decoder (0x03) then an Insert Count Increment of 0 (0x00).
+    const data = [_]u8{ 0x03, 0x00 };
+    try std.testing.expectError(error.QpackError, stack.ingest(14, &data, false));
+    try std.testing.expectEqual(@as(?u64, QPACK_DECODER_STREAM_ERROR), stack.conn_error_code);
 }

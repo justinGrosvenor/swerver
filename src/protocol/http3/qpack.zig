@@ -390,6 +390,9 @@ pub const Encoder = struct {
                 // Insert Count Increment: 00xxxxxx
                 const result = try decodeInteger(data[offset..], 6);
                 offset += result.len;
+                // RFC 9204 §4.4.3: an Insert Count Increment of 0 is invalid
+                // and MUST be treated as a QPACK_DECODER_STREAM_ERROR.
+                if (result.value == 0) return error.InvalidEncoding;
                 self.acked_insert_count += result.value;
             }
         }
