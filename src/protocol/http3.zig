@@ -396,6 +396,20 @@ pub const Stack = struct {
 
         const stream_type = self.getStreamType(stream_id);
 
+        // RFC 9114 §6.2.1 / RFC 9204 §4.2: the control, QPACK encoder, and
+        // QPACK decoder streams are critical and must stay open for the life
+        // of the connection. The peer closing one (a FIN on a subsequent
+        // frame of an already-classified critical stream) is a connection
+        // error of type H3_CLOSED_CRITICAL_STREAM. Request streams FIN
+        // normally and are excluded; the first-frame-with-FIN case is handled
+        // in the per-type dispatch below.
+        if (end_stream and (stream_type == .control or
+            stream_type == .qpack_encoder or stream_type == .qpack_decoder))
+        {
+            self.conn_error_code = H3_CLOSED_CRITICAL_STREAM;
+            return error.ConnectionError;
+        }
+
         switch (stream_type) {
             .request => {
                 return self.processRequestStream(stream_id, data, end_stream);
@@ -423,7 +437,16 @@ pub const Stack = struct {
                         // to be a control stream MUST be treated as a
                         // connection error of type H3_STREAM_CREATION_ERROR."
                         if (self.peer_control_stream) |existing| {
-                            if (existing != stream_id) return error.ConnectionError;
+                            if (existing != stream_id) {
+                                self.conn_error_code = H3_STREAM_CREATION_ERROR;
+                                return error.ConnectionError;
+                            }
+                        }
+                        // A control stream opened and immediately closed (FIN
+                        // on its first frame) is H3_CLOSED_CRITICAL_STREAM.
+                        if (end_stream) {
+                            self.conn_error_code = H3_CLOSED_CRITICAL_STREAM;
+                            return error.ConnectionError;
                         }
                         self.peer_control_stream = stream_id;
                         self.control_consumed = uni_type.len;
@@ -438,7 +461,14 @@ pub const Stack = struct {
                         // stream type MUST be treated as a connection error
                         // of type H3_STREAM_CREATION_ERROR."
                         if (self.peer_qpack_encoder) |existing| {
-                            if (existing != stream_id) return error.ConnectionError;
+                            if (existing != stream_id) {
+                                self.conn_error_code = H3_STREAM_CREATION_ERROR;
+                                return error.ConnectionError;
+                            }
+                        }
+                        if (end_stream) {
+                            self.conn_error_code = H3_CLOSED_CRITICAL_STREAM;
+                            return error.ConnectionError;
                         }
                         self.peer_qpack_encoder = stream_id;
                         // Process encoder stream instructions (updates our decoder's table)
@@ -450,7 +480,14 @@ pub const Stack = struct {
                     .qpack_decoder => {
                         // RFC 9204 §4.2: see qpack_encoder comment above.
                         if (self.peer_qpack_decoder) |existing| {
-                            if (existing != stream_id) return error.ConnectionError;
+                            if (existing != stream_id) {
+                                self.conn_error_code = H3_STREAM_CREATION_ERROR;
+                                return error.ConnectionError;
+                            }
+                        }
+                        if (end_stream) {
+                            self.conn_error_code = H3_CLOSED_CRITICAL_STREAM;
+                            return error.ConnectionError;
                         }
                         self.peer_qpack_decoder = stream_id;
                         // Process decoder stream instructions (acknowledgments to our encoder)
@@ -460,11 +497,19 @@ pub const Stack = struct {
                         return .{ .consumed = self.qpack_dec_consumed, .events = res.events, .need_more = res.need_more };
                     },
                     .push => {
-                        // Push streams (server to client only)
+                        // RFC 9114 §6.2.2: push streams are server-initiated.
+                        // A server that receives one (a client-opened push
+                        // stream) MUST treat it as a connection error of type
+                        // H3_STREAM_CREATION_ERROR.
+                        if (self.is_server) {
+                            self.conn_error_code = H3_STREAM_CREATION_ERROR;
+                            return error.ConnectionError;
+                        }
                         return .{ .consumed = data.len, .events = &.{}, .need_more = false };
                     },
                     _ => {
-                        // Unknown stream type - skip
+                        // Unknown (reserved / grease) stream type: discard the
+                        // stream's data per RFC 9114 §6.2 and §9.
                         return .{ .consumed = data.len, .events = &.{}, .need_more = false };
                     },
                 }
@@ -1919,4 +1964,55 @@ test "control stream: an increasing GOAWAY id is H3_ID_ERROR" {
     const g2 = try frame.writeGoawayFrame(buf[plen + g1 ..], 8);
     try std.testing.expectError(error.ConnectionError, stack.ingest(2, buf[0 .. plen + g1 + g2], false));
     try std.testing.expectEqual(@as(?u64, H3_ID_ERROR), stack.conn_error_code);
+}
+
+test "uni stream: a second control stream is H3_STREAM_CREATION_ERROR" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    var buf: [256]u8 = undefined;
+    const total = try encodeControlStreamPrologue(&buf);
+    _ = try stack.ingest(2, buf[0..total], false);
+    try std.testing.expectError(error.ConnectionError, stack.ingest(6, buf[0..total], false));
+    try std.testing.expectEqual(@as(?u64, H3_STREAM_CREATION_ERROR), stack.conn_error_code);
+}
+
+test "uni stream: a client-opened push stream is H3_STREAM_CREATION_ERROR" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    // Uni stream whose first byte is the push stream type (0x01).
+    const data = [_]u8{ 0x01, 0x00 };
+    try std.testing.expectError(error.ConnectionError, stack.ingest(2, &data, false));
+    try std.testing.expectEqual(@as(?u64, H3_STREAM_CREATION_ERROR), stack.conn_error_code);
+}
+
+test "uni stream: closing the control stream is H3_CLOSED_CRITICAL_STREAM" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    var buf: [256]u8 = undefined;
+    const total = try encodeControlStreamPrologue(&buf);
+    // Open the control stream (no FIN): accepted.
+    _ = try stack.ingest(2, buf[0..total], false);
+    try std.testing.expect(stack.conn_error_code == null);
+    // A later empty frame with FIN closes the critical stream.
+    const empty: []const u8 = &.{};
+    try std.testing.expectError(error.ConnectionError, stack.ingest(2, empty, true));
+    try std.testing.expectEqual(@as(?u64, H3_CLOSED_CRITICAL_STREAM), stack.conn_error_code);
+}
+
+test "uni stream: a control stream closed on its first frame is H3_CLOSED_CRITICAL_STREAM" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    var buf: [256]u8 = undefined;
+    const total = try encodeControlStreamPrologue(&buf);
+    // SETTINGS plus FIN on the very first frame of the control stream.
+    try std.testing.expectError(error.ConnectionError, stack.ingest(2, buf[0..total], true));
+    try std.testing.expectEqual(@as(?u64, H3_CLOSED_CRITICAL_STREAM), stack.conn_error_code);
 }
