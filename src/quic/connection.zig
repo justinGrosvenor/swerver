@@ -1239,7 +1239,19 @@ pub const Connection = struct {
         return switch (result) {
             .complete => true,
             .in_progress => false,
-            .failed => Error.HandshakeFailed,
+            .failed => blk: {
+                // RFC 9001 §4.8 / §8: a fatal TLS alert during the handshake is
+                // a CRYPTO_ERROR connection close whose code is 0x0100 + alert.
+                // OpenSSL records the alert through the QUIC alert callback, e.g.
+                // no_application_protocol (no common ALPN), missing_extension
+                // (the quic_transport_parameters extension is absent), or
+                // unexpected_message (a KeyUpdate or EndOfEarlyData during the
+                // handshake). Without this the failure was silently swallowed.
+                if (session.lastAlert()) |alert| {
+                    self.close(types.TransportError.fromTlsAlert(alert), "TLS alert");
+                }
+                break :blk Error.HandshakeFailed;
+            },
         };
     }
 

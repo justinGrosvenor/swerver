@@ -542,6 +542,14 @@ pub const Session = struct {
         return ffi.getSelectedAlpn(self.ssl);
     }
 
+    /// The most recent fatal TLS alert OpenSSL asked us to send during the
+    /// handshake (via the QUIC alert callback), or null if there was none.
+    /// QUIC encodes it as a CONNECTION_CLOSE with error code 0x0100 + alert.
+    pub fn lastAlert(self: *const Session) ?u8 {
+        const state = self.quic orelse return null;
+        return state.last_alert;
+    }
+
     pub fn getPeerCertSubject(self: *const Session, buf: []u8) ?[]const u8 {
         return ffi.getPeerCertSubject(self.ssl, buf);
     }
