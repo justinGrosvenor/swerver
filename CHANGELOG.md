@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.36 — 2026-12-07
+
+### HTTP/3 conformance
+
+- swerver now serializes a QUIC or HTTP/3 CONNECTION_CLOSE when a peer violates
+  the protocol, instead of staying silent. Previously no CONNECTION_CLOSE frame
+  was ever put on the wire, so malformed QUIC, TLS, HTTP/3, and QPACK input was
+  dropped without telling the peer why.
+- QUIC transport: close with the correct transport error code on invalid client
+  transport parameters, malformed or illegal frames, reserved header bits,
+  frames that are forbidden in Initial or Handshake packets, CRYPTO buffer
+  overflow, and stream-state violations (RFC 9000).
+- TLS: a fatal handshake alert (no common ALPN, an absent
+  quic_transport_parameters extension, an unexpected handshake message) now
+  closes the connection with the matching CRYPTO_ERROR code (RFC 9001).
+- HTTP/3: reject a malformed request (bad pseudo-headers, an uppercase field
+  name, a connection-specific field) with H3_MESSAGE_ERROR, a DATA frame before
+  HEADERS with H3_FRAME_UNEXPECTED, and control-stream, SETTINGS,
+  stream-creation, and closed-critical-stream violations with their RFC 9114
+  error codes.
+- QPACK: a field section that cannot be decoded, or an invalid encoder-stream or
+  decoder-stream instruction, now closes with the matching RFC 9204 error code.
+
 ## 0.1.0-alpha.35 — 2026-11-19
 
 ### Gateway security
