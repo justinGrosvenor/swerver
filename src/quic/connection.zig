@@ -884,7 +884,17 @@ pub const Connection = struct {
     /// the root causes of the h3 request-stream buffering bugs.
     pub fn processHttp3Stream(self: *Connection, stream_id: u64, data: []const u8, end_stream: bool) Error!http3.IngestResult {
         if (self.http3_stack) |*stack| {
-            return stack.ingest(stream_id, data, end_stream) catch return Error.ProtocolViolation;
+            return stack.ingest(stream_id, data, end_stream) catch {
+                // The stack records a connection-level H3/QPACK error code on
+                // `conn_error_code` when it rejects peer data. Close with it so
+                // buildResponseFlight serializes an application CONNECTION_CLOSE
+                // (frame 0x1d). close is first-wins, so a later error is a no-op.
+                if (stack.conn_error_code) |h3_code| {
+                    self.closeApp(h3_code, "HTTP/3 error");
+                    stack.conn_error_code = null;
+                }
+                return Error.ProtocolViolation;
+            };
         }
         return Error.InvalidState;
     }

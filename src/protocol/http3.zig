@@ -18,6 +18,32 @@ pub const Error = error{
     UnexpectedEnd,
 };
 
+/// HTTP/3 error codes (RFC 9114 §8.1) and QPACK error codes (RFC 9204 §8.3).
+/// These are the error code carried by an application CONNECTION_CLOSE frame
+/// (type 0x1d). When the Stack detects a connection-level violation it records
+/// one of these in `conn_error_code`; the QUIC layer reads it and calls
+/// Connection.closeApp so buildResponseFlight serializes the close.
+pub const H3_NO_ERROR: u64 = 0x0100;
+pub const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x0101;
+pub const H3_INTERNAL_ERROR: u64 = 0x0102;
+pub const H3_STREAM_CREATION_ERROR: u64 = 0x0103;
+pub const H3_CLOSED_CRITICAL_STREAM: u64 = 0x0104;
+pub const H3_FRAME_UNEXPECTED: u64 = 0x0105;
+pub const H3_FRAME_ERROR: u64 = 0x0106;
+pub const H3_EXCESSIVE_LOAD: u64 = 0x0107;
+pub const H3_ID_ERROR: u64 = 0x0108;
+pub const H3_SETTINGS_ERROR: u64 = 0x0109;
+pub const H3_MISSING_SETTINGS: u64 = 0x010a;
+pub const H3_REQUEST_REJECTED: u64 = 0x010b;
+pub const H3_REQUEST_CANCELLED: u64 = 0x010c;
+pub const H3_REQUEST_INCOMPLETE: u64 = 0x010d;
+pub const H3_MESSAGE_ERROR: u64 = 0x010e;
+pub const H3_CONNECT_ERROR: u64 = 0x010f;
+pub const H3_VERSION_FALLBACK: u64 = 0x0110;
+pub const QPACK_DECOMPRESSION_FAILED: u64 = 0x0200;
+pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x0201;
+pub const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202;
+
 fn lowercaseName(store: *[64][64]u8, idx: *usize, name: []const u8) ![]const u8 {
     if (name.len == 0) return name;
     if (name[0] == ':') return name;
@@ -191,6 +217,11 @@ pub const Stack = struct {
     peer_qpack_decoder: ?u64,
     /// SETTINGS received from peer
     peer_settings_received: bool,
+    /// Set to an H3/QPACK error code (the constants above) when the Stack
+    /// detects a connection-level violation while ingesting peer data. The
+    /// QUIC layer (Connection.processHttp3Stream) reads this after an ingest
+    /// error and closes the connection with it. null means no H3 error.
+    conn_error_code: ?u64 = null,
     /// Our SETTINGS
     settings: Settings,
     /// Event buffer. `clearRetainingCapacity` is called once per QUIC
@@ -476,6 +507,77 @@ pub const Stack = struct {
     ///   The only allocations are the `self.events.append` calls,
     ///   which amortize to zero via `clearRetainingCapacity` called
     ///   once per QUIC packet by the handler.
+    /// Validate a decoded HTTP/3 request header set per RFC 9114 §4.1.2, §4.2
+    /// and §4.3.1. Returns the H3 error code the connection should close with,
+    /// or null when the request is well-formed. All malformations map to
+    /// H3_MESSAGE_ERROR: duplicate / missing / prohibited pseudo-headers, a
+    /// pseudo-header after a regular field, an uppercase field name, a
+    /// connection-specific field, or a `te` value other than "trailers".
+    fn validateRequestHeaders(headers: []const Header) ?u64 {
+        var seen_regular = false;
+        var have_method = false;
+        var have_scheme = false;
+        var have_path = false;
+        var have_authority = false;
+        var method_is_connect = false;
+
+        for (headers) |h| {
+            if (h.name.len == 0) return H3_MESSAGE_ERROR;
+
+            if (h.name[0] == ':') {
+                // Pseudo-headers MUST precede all regular fields (§4.3.1).
+                if (seen_regular) return H3_MESSAGE_ERROR;
+                if (std.mem.eql(u8, h.name, ":method")) {
+                    if (have_method) return H3_MESSAGE_ERROR;
+                    have_method = true;
+                    method_is_connect = std.mem.eql(u8, h.value, "CONNECT");
+                } else if (std.mem.eql(u8, h.name, ":scheme")) {
+                    if (have_scheme) return H3_MESSAGE_ERROR;
+                    have_scheme = true;
+                } else if (std.mem.eql(u8, h.name, ":path")) {
+                    if (have_path) return H3_MESSAGE_ERROR;
+                    have_path = true;
+                } else if (std.mem.eql(u8, h.name, ":authority")) {
+                    if (have_authority) return H3_MESSAGE_ERROR;
+                    have_authority = true;
+                } else {
+                    // Unknown request pseudo-header, or a response-only one
+                    // such as :status. Either is prohibited on a request.
+                    return H3_MESSAGE_ERROR;
+                }
+                continue;
+            }
+
+            seen_regular = true;
+
+            // Field names MUST be lowercase in HTTP/3 (§4.2).
+            for (h.name) |c| {
+                if (c >= 'A' and c <= 'Z') return H3_MESSAGE_ERROR;
+            }
+
+            // Connection-specific header fields are prohibited (§4.2).
+            if (std.mem.eql(u8, h.name, "connection") or
+                std.mem.eql(u8, h.name, "keep-alive") or
+                std.mem.eql(u8, h.name, "proxy-connection") or
+                std.mem.eql(u8, h.name, "transfer-encoding") or
+                std.mem.eql(u8, h.name, "upgrade"))
+            {
+                return H3_MESSAGE_ERROR;
+            }
+            // The only permitted value of the TE header field is "trailers".
+            if (std.mem.eql(u8, h.name, "te") and !std.mem.eql(u8, h.value, "trailers")) {
+                return H3_MESSAGE_ERROR;
+            }
+        }
+
+        // Mandatory pseudo-headers (§4.3.1). CONNECT omits :scheme and :path
+        // and instead requires :authority, which real clients always send.
+        if (!have_method) return H3_MESSAGE_ERROR;
+        if (!method_is_connect and (!have_scheme or !have_path)) return H3_MESSAGE_ERROR;
+
+        return null;
+    }
+
     fn processRequestStream(
         self: *Stack,
         stream_id: u64,
@@ -514,12 +616,31 @@ pub const Stack = struct {
             switch (parse_result.frame) {
                 .headers => |hdr| {
                     const decoded = self.qpack_decoder.decode(hdr.encoded_headers) catch {
+                        // RFC 9204 §8.3: a field section that cannot be decoded
+                        // is a QPACK_DECOMPRESSION_FAILED connection error.
+                        self.conn_error_code = QPACK_DECOMPRESSION_FAILED;
                         return error.QpackError;
                     };
                     owned_headers = try self.copyHeaders(decoded);
+                    // RFC 9114 §4.1.2 / §4.3.1: reject a malformed request before
+                    // it reaches the router. Only the first HEADERS frame carries
+                    // the request message; a later HEADERS frame is trailers.
+                    if (!have_headers) {
+                        if (validateRequestHeaders(owned_headers)) |h3_code| {
+                            self.conn_error_code = h3_code;
+                            return error.ConnectionError;
+                        }
+                    }
                     have_headers = true;
                 },
                 .data => |d| {
+                    // RFC 9114 §4.1: a DATA frame that arrives before any HEADERS
+                    // frame on a request stream is an H3_FRAME_UNEXPECTED
+                    // connection error.
+                    if (!have_headers) {
+                        self.conn_error_code = H3_FRAME_UNEXPECTED;
+                        return error.ConnectionError;
+                    }
                     if (self.body_used + d.data.len > self.body_storage.len) return error.BufferTooSmall;
                     @memcpy(self.body_storage[self.body_used..][0..d.data.len], d.data);
                     self.body_used += d.data.len;
@@ -1361,14 +1482,26 @@ test "request stream: slow-path multi-ingest with 8KB POST body" {
     try std.testing.expectEqualStrings(&body, req.body);
 }
 
-test "request stream: FIN without HEADERS frame is malformed" {
+test "request stream: DATA before HEADERS is H3_FRAME_UNEXPECTED" {
     const allocator = std.testing.allocator;
     var stack = Stack.init(allocator, true);
     defer stack.deinit();
 
     var buf: [64]u8 = undefined;
     const data_len = try frame.writeDataFrame(&buf, "orphan body");
-    try std.testing.expectError(error.InvalidFrame, stack.ingest(0, buf[0..data_len], true));
+    // A DATA frame with no preceding HEADERS is a connection error; the stack
+    // records the H3 code for the QUIC layer to close with.
+    try std.testing.expectError(error.ConnectionError, stack.ingest(0, buf[0..data_len], true));
+    try std.testing.expectEqual(@as(?u64, H3_FRAME_UNEXPECTED), stack.conn_error_code);
+}
+
+test "request stream: empty stream with FIN and no frames is malformed" {
+    const allocator = std.testing.allocator;
+    var stack = Stack.init(allocator, true);
+    defer stack.deinit();
+
+    const empty: []const u8 = &.{};
+    try std.testing.expectError(error.InvalidFrame, stack.ingest(0, empty, true));
 }
 
 test "request stream: zero per-request heap alloc after warmup" {
@@ -1559,4 +1692,100 @@ test "response encoder streaming" {
     try std.testing.expectEqual(@as(usize, 3), chunks);
     try std.testing.expect(encoder.isDone());
     try std.testing.expectEqual(@as(usize, 0), encoder.remainingBytes());
+}
+
+test "validateRequestHeaders: well-formed request is accepted" {
+    const h = [_]Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":authority", .value = "example.com" },
+        .{ .name = "user-agent", .value = "h3spec" },
+    };
+    try std.testing.expect(Stack.validateRequestHeaders(&h) == null);
+}
+
+test "validateRequestHeaders: duplicate pseudo-header is H3_MESSAGE_ERROR" {
+    const h = [_]Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":path", .value = "/other" },
+    };
+    try std.testing.expectEqual(@as(?u64, H3_MESSAGE_ERROR), Stack.validateRequestHeaders(&h));
+}
+
+test "validateRequestHeaders: missing mandatory pseudo-header is H3_MESSAGE_ERROR" {
+    const h = [_]Header{
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+    };
+    try std.testing.expectEqual(@as(?u64, H3_MESSAGE_ERROR), Stack.validateRequestHeaders(&h));
+}
+
+test "validateRequestHeaders: pseudo-header after a regular field is H3_MESSAGE_ERROR" {
+    const h = [_]Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = "accept", .value = "*/*" },
+        .{ .name = ":path", .value = "/" },
+    };
+    try std.testing.expectEqual(@as(?u64, H3_MESSAGE_ERROR), Stack.validateRequestHeaders(&h));
+}
+
+test "validateRequestHeaders: prohibited pseudo-header is H3_MESSAGE_ERROR" {
+    const h = [_]Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":status", .value = "200" },
+    };
+    try std.testing.expectEqual(@as(?u64, H3_MESSAGE_ERROR), Stack.validateRequestHeaders(&h));
+}
+
+test "validateRequestHeaders: uppercase field name is H3_MESSAGE_ERROR" {
+    const h = [_]Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = "X-Custom", .value = "1" },
+    };
+    try std.testing.expectEqual(@as(?u64, H3_MESSAGE_ERROR), Stack.validateRequestHeaders(&h));
+}
+
+test "validateRequestHeaders: connection-specific fields are H3_MESSAGE_ERROR" {
+    inline for (.{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" }) |bad| {
+        const h = [_]Header{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":path", .value = "/" },
+            .{ .name = bad, .value = "x" },
+        };
+        try std.testing.expectEqual(@as(?u64, H3_MESSAGE_ERROR), Stack.validateRequestHeaders(&h));
+    }
+}
+
+test "validateRequestHeaders: te may only be trailers" {
+    const bad = [_]Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = "te", .value = "gzip" },
+    };
+    try std.testing.expectEqual(@as(?u64, H3_MESSAGE_ERROR), Stack.validateRequestHeaders(&bad));
+    const ok = [_]Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = "te", .value = "trailers" },
+    };
+    try std.testing.expect(Stack.validateRequestHeaders(&ok) == null);
+}
+
+test "validateRequestHeaders: CONNECT omits scheme and path" {
+    const h = [_]Header{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "example.com:443" },
+    };
+    try std.testing.expect(Stack.validateRequestHeaders(&h) == null);
 }
